@@ -2,6 +2,7 @@ import base64
 import contextlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,8 +12,8 @@ import requests
 
 from insta360_drive.drive import Drive
 from insta360_drive.insta360 import Asset, Insta360, Part
-from insta360_drive.state import SyncError, file_md5, write_json
-from insta360_drive.sync import sync
+from insta360_drive.state import SyncError, file_md5, key, long_path, read_json, write_json
+from insta360_drive.sync import MANIFEST_VERSION, sync
 
 
 def response(status, payload=None, headers=None, content=None):
@@ -118,7 +119,9 @@ class SyncTests(unittest.TestCase):
     def test_dry_run_then_upload_then_skip(self):
         source = Mock(source_key="account")
         source.assets.return_value = [Asset("asset", "clip.mp4", "revision")]
-        source.parts.return_value = [Part("clip.mp4", 4, "https://cloud-media-hzf.insta360.com/example")]
+        proxy = Part("clip.LRV", 2, "https://cloud-media-hzf.insta360.com/proxy")
+        original = Part("clip.mp4", 4, "https://cloud-media-hzf.insta360.com/example")
+        source.parts.return_value = [proxy, original]
         source.download.side_effect = lambda _part, path: path.write_bytes(b"clip")
         drive = Mock()
         remote = {}
@@ -130,16 +133,55 @@ class SyncTests(unittest.TestCase):
             return file
 
         drive.upload.side_effect = upload
-        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
-            state = Path(directory)
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, long_path(state))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
             sync(source, drive, "folder", state, limit=1, dry_run=True)
             source.download.assert_not_called()
             drive.upload.assert_not_called()
+            self.assertIn("待同步 1 条素材、1 个文件", output.getvalue())
             sync(source, drive, "folder", state, limit=None, dry_run=False)
             sync(source, drive, "folder", state, limit=None, dry_run=False)
             drive.upload.assert_called_once()
+            source.download.assert_called_once()
+            self.assertEqual(source.download.call_args.args[0], original)
+            self.assertEqual(list(remote), [key("account", "asset", 1, original.name, original.size, original.md5)])
             self.assertEqual(source.parts.call_count, 2)
-            self.assertFalse(any(state.rglob("*.part")))
+            self.assertFalse(any(long_path(state).rglob("*.part")))
+
+    def test_legacy_manifest_and_proxy_only_assets(self):
+        source = Mock(source_key="account")
+        source.assets.return_value = [Asset("proxy", "clip.LRV", "revision"), Asset("asset", "clip.mp4", "revision")]
+        proxy = Part("clip.LRV", 2, "https://cloud-media-hzf.insta360.com/proxy")
+        original = Part("clip.mp4", 4, "https://cloud-media-hzf.insta360.com/example")
+        source.parts.side_effect = lambda asset: [proxy] if asset == "proxy" else [proxy, original]
+        proxy_key = key("account", "asset", 0, proxy.name, proxy.size, proxy.md5)
+        original_key = key("account", "asset", 1, original.name, original.size, original.md5)
+        remote = {proxy_key: {"size": "2"}, original_key: {"size": "4", "md5Checksum": "checksum"}}
+        drive = Mock()
+        drive.index.side_effect = lambda _folder, _source: dict(remote)
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, long_path(state))
+        media = long_path(state) / "jobs" / key("folder", "account") / "media"
+        old_manifest = media / f"{key('asset')}.json"
+        write_json(old_manifest, {"revision": "revision", "parts": [
+            {"key": proxy_key, "size": 2, "md5": None},
+            {"key": original_key, "size": 4, "md5": "checksum"},
+        ]})
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            sync(source, drive, "folder", state, limit=1, dry_run=False)
+            self.assertIn("上传 0 个文件，跳过 1 个已存在文件", output.getvalue())
+            self.assertEqual(read_json(old_manifest), {"version": MANIFEST_VERSION, "revision": "revision", "parts": [
+                {"key": original_key, "size": 4, "md5": "checksum"},
+            ]})
+            self.assertEqual(read_json(media / f"{key('proxy')}.json")["parts"], [])
+            del remote[proxy_key]
+            sync(source, drive, "folder", state, limit=1, dry_run=False)
+
+        source.download.assert_not_called()
+        drive.upload.assert_not_called()
+        self.assertEqual(source.parts.call_count, 2)
 
 
 if __name__ == "__main__":

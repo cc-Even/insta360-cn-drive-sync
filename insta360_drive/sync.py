@@ -3,7 +3,10 @@ from pathlib import Path
 
 from .drive import Drive
 from .insta360 import Insta360
-from .state import SyncError, file_md5, key, private_dir, read_json, write_json
+from .state import SyncError, file_md5, key, long_path, private_dir, read_json, write_json
+
+
+MANIFEST_VERSION = 2  # Version 2 excludes LRV proxy files.
 
 
 def remote_name(media_id: str, name: str) -> str:
@@ -29,14 +32,17 @@ def sync(source: Insta360, drive: Drive, folder: str, state: Path, limit: int | 
     drive.check_folder(folder)
     source.check_session(refresh=not dry_run)
     index = drive.index(folder, source.source_key)
-    work = state / "jobs" / key(folder, source.source_key)
+    work = long_path(state) / "jobs" / key(folder, source.source_key)
     considered = uploaded = skipped = pending = 0
 
     for asset in source.assets():
         manifest_file = work / "media" / f"{key(asset.id)}.json"
         previous = read_json(manifest_file)
-        if previous and previous.get("revision") == asset.revision and previous.get("parts") and all(
-            remote_matches(index.get(item["key"]), item["size"], item.get("md5")) for item in previous["parts"]
+        if (
+            previous and previous.get("version") == MANIFEST_VERSION
+            and previous.get("revision") == asset.revision
+            and isinstance(previous.get("parts"), list)
+            and all(remote_matches(index.get(item["key"]), item["size"], item.get("md5")) for item in previous["parts"])
         ):
             skipped += len(previous["parts"])
             if not dry_run:
@@ -47,6 +53,8 @@ def sync(source: Insta360, drive: Drive, folder: str, state: Path, limit: int | 
         manifest = []
         missing = []
         for position, part in enumerate(parts):
+            if part.name.rstrip().lower().endswith(".lrv"):
+                continue
             identity = key(source.source_key, asset.id, position, part.name, part.size, part.md5)
             remote = index.get(identity)
             if remote_matches(remote, part.size, part.md5):
@@ -75,7 +83,7 @@ def sync(source: Insta360, drive: Drive, folder: str, state: Path, limit: int | 
                 manifest.append({"key": identity, "size": part.size, "md5": checksum})
                 uploaded += 1
                 print(f"已校验上传第 {uploaded} 个文件（{part.size / 1024**2:.1f} MiB）", flush=True)
-            write_json(manifest_file, {"revision": asset.revision, "parts": manifest})
+            write_json(manifest_file, {"version": MANIFEST_VERSION, "revision": asset.revision, "parts": manifest})
             clean_staging(work, manifest)
 
         if limit is not None and considered >= limit:

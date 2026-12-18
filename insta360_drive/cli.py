@@ -16,7 +16,7 @@ from oauthlib.oauth2 import OAuth2Error
 
 from .drive import SCOPE, Drive
 from .insta360 import Insta360, new_equipment_code, token_info
-from .state import SyncError, private_dir, read_json, write_json
+from .state import SyncError, long_path, private_dir, read_json, write_json
 from .sync import sync
 
 
@@ -109,7 +109,7 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     try:
-        state = private_dir(args.state_dir.expanduser().resolve())
+        state = private_dir(long_path(args.state_dir.expanduser().resolve()))
         with FileLock(state / "sync.lock", timeout=0):
             if args.action == "insta-login":
                 import_insta(state, args.from_session)
